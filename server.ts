@@ -754,9 +754,10 @@ const pad = {
   known: false, // whether anyone has set it since the server started
   notes: "",
   last: null as Checked | null, // the latest finished check of Lean's current version
-  // The buffer as the agent last read or wrote it. write_lean refuses to
-  // overwrite a buffer the user changed after that.
-  agentSeen: null as string | null,
+  // The buffer as each caller last read or wrote it: the in-app agent, and
+  // external MCP clients together. write_lean refuses to overwrite a buffer
+  // the user changed after the caller's own last read — see #1.
+  seen: { agent: null, external: null } as Record<Caller, string | null>,
   // The buffer at the end of the agent's last turn, for "has the user changed it since".
   afterTurn: null as string | null,
   // Whether the pad was put back from its history since the agent's last turn.
@@ -770,24 +771,25 @@ const pad = {
 // Who changed the buffer. `user` typed in the editor, `diagram` is the user
 // drawing in the diagram pane, `agent` is a tool call, `restore` is a commit
 // coming back from the history.
+type Caller = "agent" | "external";
 type By = "user" | "diagram" | "agent" | "restore";
 
 // Every change to the buffer goes through here, whichever way it travelled,
 // so that the pad, the pages, the agent's view of the buffer and the history
 // hear of it in one place. A page that typed the text has it already. Any
 // other change is sent to every page, which takes it as an edit.
-function setCode(code: string, by: By, more: { title?: string; what?: string; focus?: { d: number; k: number | null } | null } = {}) {
+function setCode(code: string, by: By, more: { who?: Caller; title?: string; what?: string; focus?: { d: number; k: number | null } | null } = {}) {
   const changed = code !== pad.code || !pad.known;
   pad.code = code;
   pad.known = true;
   if (changed) persistSoon();
-  if (by === "agent") pad.agentSeen = code;
+  if (by === "agent") pad.seen[more.who ?? "agent"] = code;
   if (by === "diagram" && more.what) {
     pad.drawn.push(`${JSON.stringify(more.title ?? "")}: ${more.what}`);
     pad.uncommitted.push({ title: more.title ?? "", what: more.what });
   }
   if (by === "restore") {
-    pad.agentSeen = null;
+    pad.seen = { agent: null, external: null };
     pad.afterTurn = null;
     pad.restored = true;
     pad.drawn = [];
@@ -1046,8 +1048,8 @@ async function report(c: Checked): Promise<string> {
 
 const result = (text: string, isError = false): ToolResult => ({ text, isError });
 
-async function writeAndCheck(code: string, what: string): Promise<ToolResult> {
-  setCode(code, "agent");
+async function writeAndCheck(code: string, what: string, who: Caller): Promise<ToolResult> {
+  setCode(code, "agent", { who });
   let v: number;
   try { v = await submit(code); } catch (e: any) { return result(`${what}, but Lean could not check it: ${e?.message ?? e}`, true); }
   const o = await waitFor(v);
@@ -1055,12 +1057,13 @@ async function writeAndCheck(code: string, what: string): Promise<ToolResult> {
   return result(`${what}. ` + (await report(o.checked)));
 }
 
-async function callTool(name: string, args: any): Promise<ToolResult> {
+// `who` is the in-app agent unless the call came in over /mcp from another client.
+async function callTool(name: string, args: any, who: Caller = "agent"): Promise<ToolResult> {
   args ??= {};
   switch (name) {
     case "read_pad": {
       const o = await current();
-      pad.agentSeen = pad.code;
+      pad.seen[who] = pad.code;
       const head = [
         `Notes:\n${pad.notes.trim() ? pad.notes : "(empty)"}`,
         "",
@@ -1073,11 +1076,11 @@ async function callTool(name: string, args: any): Promise<ToolResult> {
     }
     case "write_lean": {
       if (typeof args.code !== "string") return result("write_lean needs `code`, the whole new buffer, as a string.", true);
-      if (pad.code.trim() && pad.agentSeen !== pad.code)
+      if (pad.code.trim() && pad.seen[who] !== pad.code)
         return result("Not written: the user has edited the buffer since you last read it. Call read_pad, then make your change again (edit_lean keeps their edits).", true);
       if (/^\s*import\s/m.test(args.code))
         return result("Not written: the buffer must not contain `import` lines. It is already checked on top of `import Mathlib` and the diagram prelude.", true);
-      return writeAndCheck(args.code, `Wrote the buffer (${plural(args.code.split("\n").length, "line")})`);
+      return writeAndCheck(args.code, `Wrote the buffer (${plural(args.code.split("\n").length, "line")})`, who);
     }
     case "edit_lean": {
       const old = args.old, nu = args.new;
@@ -1090,7 +1093,7 @@ async function callTool(name: string, args: any): Promise<ToolResult> {
       if (/^\s*import\s/m.test(code) && !/^\s*import\s/m.test(pad.code))
         return result("Not edited: the buffer must not contain `import` lines. It is already checked on top of `import Mathlib` and the diagram prelude.", true);
       const at = pad.code.slice(0, pad.code.indexOf(old)).split("\n").length;
-      return writeAndCheck(code, `Edited ${n > 1 ? `${n} places` : `at line ${at}`}`);
+      return writeAndCheck(code, `Edited ${n > 1 ? `${n} places` : `at line ${at}`}`, who);
     }
     case "goal_at":
     case "hover_at": {
@@ -1148,7 +1151,7 @@ function snapshot(selection: Selection | null): string {
 const agent = new Agent({
   port: PORT,
   cacheDir: CACHE,
-  call: callTool,
+  call: (name, args) => callTool(name, args),
   snapshot,
   broadcast: (ev: AgentEvent) => broadcast({ type: "agent", ev }),
   onTurnEnd: () => { pad.afterTurn = pad.code; pad.restored = false; pad.drawn = []; },
@@ -1381,7 +1384,7 @@ function load(id: string) {
   pad.code = fromHistory ? t!.code : file.code;
   pad.known = true;
   pad.last = null;
-  pad.agentSeen = null;
+  pad.seen = { agent: null, external: null };
   pad.afterTurn = null;
   pad.restored = false;
   pad.drawn = [];
@@ -1493,7 +1496,7 @@ async function mcpOne(m: any, own: boolean): Promise<object | null> {
       const name = m.params?.name;
       if (!TOOL_NAMES.has(name)) return fail(-32602, `Unknown tool: ${name}`);
       let r: ToolResult;
-      try { r = await callTool(name, m.params?.arguments ?? {}); } catch (e: any) { r = { text: String(e?.message ?? e), isError: true }; }
+      try { r = await callTool(name, m.params?.arguments ?? {}, own ? "agent" : "external"); } catch (e: any) { r = { text: String(e?.message ?? e), isError: true }; }
       return ok({ content: [{ type: "text", text: r.text }], isError: r.isError });
     }
     default: return fail(-32601, `Method not found: ${m.method}`);
@@ -1631,7 +1634,7 @@ Bun.serve({
         // The conversation that is about to go stays in the history.
         if (!agent.busy) record("edit");
         agent.reset();
-        pad.agentSeen = null;
+        pad.seen.agent = null;
         pad.afterTurn = null;
         pad.restored = false;
         pad.drawn = [];
