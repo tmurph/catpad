@@ -326,7 +326,7 @@ Two of these gate drawing. A diagram can be drawn in only when the editor and Le
 - The server listens on 127.0.0.1 only.
 - Its WebSocket only accepts its own page.
 - The MCP endpoint refuses browser-originated requests.
-- Lean is sandboxed, because `#eval` in the buffer can run IO. The sandbox has no network and cannot write outside its temp directory. On Linux (bubblewrap) it sees only `/usr`, the toolchain, the Lean project and the prelude. On macOS (`sandbox-exec`) it cannot read file contents under your home directory apart from those, but file names there and system files such as `/etc/hosts` stay readable. `CATPAD_SANDBOX=0` turns it off.
+- Lean is sandboxed, because `#eval` in the buffer can run IO. The sandbox has no network and cannot write outside its temp directory. On Linux (bubblewrap) it sees only `/usr`, the toolchain, the Lean project, the directories on `LEAN_PATH` and the prelude. On macOS (`sandbox-exec`) it cannot read file contents under your home directory apart from those, but file names there and system files such as `/etc/hosts` stay readable. `CATPAD_SANDBOX=0` turns it off.
 
 ## Projects
 

@@ -298,7 +298,8 @@ class Lean {
     const lean = leanExe(sysroot);
     // The buffer can run `#eval` with IO, so Lean runs sandboxed when it can.
     // On Linux, bubblewrap, as the Academy's does: no network, a read-only view
-    // of /usr, the toolchain, the Lean project and the prelude, a throwaway
+    // of /usr, the toolchain, the Lean project, the LEAN_PATH entries (at their
+    // real paths, so symlinks into other projects resolve) and the prelude, a throwaway
     // /tmp, and nothing else of this machine's files. On macOS, sandbox-exec:
     // no network, writes only to the temporary directories, and no reading of
     // files under the home directory except the toolchain, the project and the
@@ -311,7 +312,7 @@ class Lean {
         BWRAP!, "--unshare-all", "--die-with-parent", "--new-session",
         ...ro("/usr"),
         ...["/lib", "/lib64", "/bin"].flatMap((d) => (existsSync(d) ? ["--symlink", `usr${d}`, d] : [])),
-        ...roots.flatMap(ro), ...ro(prelude), ...ro("/etc/localtime"),
+        ...[...new Set([...roots, ...leanPath.split(delimiter).filter(Boolean).map(real)])].flatMap(ro), ...ro(prelude), ...ro("/etc/localtime"),
         "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--chdir", "/tmp", "--clearenv",
         ...Object.entries(env).flatMap(([k, v]) => ["--setenv", k, v]),
         lean, "--server",
